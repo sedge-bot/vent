@@ -57,10 +57,30 @@ Event:
 
 Walk up for `.vent/` directory or use `VENT_STORE` env var.
 
-- `events.jsonl` - Append-only source of truth (git-friendly)
-- `events.db` - SQLite with FTS5 index for fast queries
+- `events.jsonl` — **Append-only source of truth** (git-friendly).
+- `events.db` — A rebuildable SQLite + FTS5 index derived from the JSONL. Delete it and the next `vent` invocation will rebuild it from scratch.
 
-On startup, SQLite is rebuilt from JSONL if needed (same pattern as `tix` and `box`).
+On startup, SQLite is caught up from the JSONL if they've drifted (same pattern as `tix` and `box`). The JSONL is authoritative; the db is a cache.
+
+## Concurrency
+
+`vent` is designed so many processes on the **same machine** can `emit` into the same store at the same time without corrupting the JSONL or losing events. The test suite includes a load-bearing multi-process test (8 concurrent shells × 25 emits each, then full DB rebuild from JSONL) that asserts this.
+
+### How multi-writer `emit` works
+
+1. **JSONL append is atomic per record.** Each `emit` opens `events.jsonl` with `O_APPEND | O_CREAT | O_WRONLY` and performs a single `write()` for the whole record. POSIX guarantees that on a regular file opened with `O_APPEND`, each `write()` atomically seeks to end-of-file and writes, as long as the payload fits in `PIPE_BUF` (4096 bytes on Linux and macOS). `vent` caps records at 4096 bytes; anything larger fails with exit code 7 (`RecordTooLarge`) rather than risk a torn write.
+2. **SQLite is serialized by WAL + `busy_timeout`.** Each process opens its own connection in WAL mode with a 30-second busy timeout, and `emit` does a bounded exponential backoff retry on `SQLITE_BUSY` for the odd checkpoint race on a fresh store.
+3. **ULIDs are pid-seeded.** The ULID generator mixes the pid into its seed so several forked writers in the same millisecond don't collide on the primary key.
+4. **The SQLite file is not load-bearing.** If you delete `events.db` after a crash or a weird interleave, the next `Store.open` rebuilds everything from the JSONL, including `--data` payloads.
+
+### What is **not** supported
+
+**Do not share a `.vent` store across machines over a network filesystem** (NFS, SMB, SSHFS, iCloud Drive, Dropbox, Google Drive, etc.). It will corrupt eventually.
+
+- `O_APPEND` atomicity is **not guaranteed** on network filesystems. Two machines appending can interleave or lose bytes.
+- SQLite WAL mode **explicitly does not work** over network filesystems — the `-wal`/`-shm` files rely on shared-memory semantics that network fs don't provide. See [sqlite.org/wal.html](https://www.sqlite.org/wal.html). `events.db` will corrupt.
+
+If you need two machines to observe the same event stream, run one `.vent` store per machine and ship events between them out-of-band (e.g., another process that tails one JSONL and replays lines into the other). `vent` itself is intentionally a single-machine tool.
 
 ## Output Formats
 
@@ -137,8 +157,19 @@ box list --since 30m --json > messages.json
 
 ## Exit Codes
 
-- 0: Success
-- 1: Error (store not found, invalid args, etc.)
+Scripts can match on these stable codes:
+
+| Code | Meaning |
+|-----:|---------|
+| 0 | Success |
+| 1 | Generic / uncategorized error |
+| 2 | Usage error (bad flags, missing args) |
+| 3 | Store not found — run `vent init` |
+| 4 | Event not found |
+| 5 | Ambiguous event id prefix |
+| 6 | `--data` is not valid JSON |
+| 7 | Record exceeds the 4096-byte atomic-append cap |
+| 8 | Database busy (retry) |
 
 ## Design Notes
 
@@ -160,12 +191,20 @@ You could, but:
 
 ## Building
 
+Requires **Zig 0.16** (the new `std.Io` APIs). Zig 0.15 will not compile.
+
 ```bash
 cd ~/src/hack/vent
 zig build -Doptimize=ReleaseFast
 ```
 
 Binary placed in `./zig-out/bin/vent`.
+
+Run the test suite (library tests + a multi-process concurrency test that shells out to the installed binary):
+
+```bash
+zig build test
+```
 
 ## Part of sprawl
 
