@@ -127,9 +127,12 @@ pub const Store = struct {
     }
 
     fn setPragmas(self: *Store) !void {
+        // Set busy_timeout first so every subsequent statement — including
+        // PRAGMA journal_mode=WAL, which can contend with concurrent writers
+        // when many processes race to open a fresh store — inherits the wait.
+        try sqlite.exec(self.db, "PRAGMA busy_timeout=30000;");
         try sqlite.exec(self.db, "PRAGMA journal_mode=WAL;");
         try sqlite.exec(self.db, "PRAGMA synchronous=NORMAL;");
-        try sqlite.exec(self.db, "PRAGMA busy_timeout=30000;");
         try sqlite.exec(self.db, "PRAGMA foreign_keys=ON;");
     }
 
@@ -307,6 +310,25 @@ pub const Store = struct {
             parsed.deinit();
         }
 
+        // Under heavy multi-writer contention a few ms of SQLITE_BUSY can slip
+        // past PRAGMA busy_timeout (e.g. WAL checkpoint races on fresh stores).
+        // A tiny retry loop turns that into a stutter instead of a failure.
+        var attempt: u8 = 0;
+        while (true) : (attempt += 1) {
+            return self.emitOnce(source, message, level, data) catch |err| switch (err) {
+                sqlite.Error.SqliteBusy => {
+                    if (attempt >= 10) return err;
+                    // 1ms, 2ms, 4ms, 8ms ... capped.
+                    const ms: u64 = @as(u64, 1) << @intCast(@min(attempt, 6));
+                    self.io.sleep(std.Io.Duration.fromMilliseconds(@intCast(ms)), .awake) catch {};
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn emitOnce(self: *Store, source: []const u8, message: []const u8, level: Level, data: ?[]const u8) ![]u8 {
         const now_ms: i64 = std.Io.Clock.now(.real, self.io).toMilliseconds();
         const id = try self.ulid.nextNow(self.io, self.allocator);
         errdefer self.allocator.free(id);
