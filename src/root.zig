@@ -7,3 +7,9 @@ pub const Event = store.Event;
 pub const Level = store.Level;
 pub const ListOptions = store.ListOptions;
 pub const StoreError = store.StoreError;
+
+pub const version = "0.1.0";
+
+test {
+    _ = @import("tests.zig");
+}

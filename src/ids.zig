@@ -21,8 +21,8 @@ pub const Generator = struct {
         return out;
     }
 
-    pub fn nextNow(self: *Generator, allocator: std.mem.Allocator) ![]u8 {
-        const now_ms: u64 = @intCast(std.time.milliTimestamp());
+    pub fn nextNow(self: *Generator, io: std.Io, allocator: std.mem.Allocator) ![]u8 {
+        const now_ms: u64 = @intCast(std.Io.Clock.now(.real, io).toMilliseconds());
         return self.next(allocator, now_ms);
     }
 
@@ -63,8 +63,11 @@ fn encodeUlid(value: u128) [26]u8 {
     return out;
 }
 
-pub fn seedFromTime() u64 {
-    const ms: u64 = @intCast(std.time.milliTimestamp());
-    const ns: u64 = @intCast(std.time.nanoTimestamp() & 0xFFFFFFFF);
-    return ms ^ ns;
+pub fn seedFromTime(io: std.Io) u64 {
+    // Mix the wall clock with the pid so concurrent processes spawned in the
+    // same millisecond get distinct PRNG seeds (otherwise their first ULID
+    // collides on the events PK and emit() fails with a constraint error).
+    const ms: u64 = @intCast(std.Io.Clock.now(.real, io).toMilliseconds());
+    const pid: u64 = @intCast(std.c.getpid());
+    return ms ^ (pid *% 0x9E3779B97F4A7C15);
 }
