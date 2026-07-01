@@ -21,8 +21,8 @@ pub const Generator = struct {
         return out;
     }
 
-    pub fn nextNow(self: *Generator, allocator: std.mem.Allocator) ![]u8 {
-        const now_ms: u64 = @intCast(std.time.milliTimestamp());
+    pub fn nextNow(self: *Generator, io: std.Io, allocator: std.mem.Allocator) ![]u8 {
+        const now_ms: u64 = @intCast(std.Io.Clock.now(.real, io).toMilliseconds());
         return self.next(allocator, now_ms);
     }
 
@@ -63,8 +63,9 @@ fn encodeUlid(value: u128) [26]u8 {
     return out;
 }
 
-pub fn seedFromTime() u64 {
-    const ms: u64 = @intCast(std.time.milliTimestamp());
-    const ns: u64 = @intCast(std.time.nanoTimestamp() & 0xFFFFFFFF);
+pub fn seedFromTime(io: std.Io) u64 {
+    const now = std.Io.Clock.now(.real, io);
+    const ms: u64 = @intCast(now.toMilliseconds());
+    const ns: u64 = @intCast(now.nanoseconds & 0xFFFFFFFF);
     return ms ^ ns;
 }

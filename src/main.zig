@@ -26,16 +26,15 @@ fn writeJsonString(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const arena_alloc = init.arena.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(arena_alloc);
 
     var stdout_buf: [8192]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
     defer stdout.flush() catch {};
 
@@ -57,22 +56,22 @@ pub fn main() !void {
     }
 
     if (std.mem.eql(u8, cmd, "init")) {
-        cmdInit(allocator, stdout, cmd_args) catch |err| dieOnError(err);
+        cmdInit(allocator, io, stdout, cmd_args) catch |err| dieOnError(err);
         return;
     }
 
-    const store_dir = discoverStore(allocator) catch |err| dieOnError(err);
+    const store_dir = discoverStore(allocator, io, init.environ_map) catch |err| dieOnError(err);
     defer allocator.free(store_dir);
 
-    var store = Store.open(allocator, store_dir) catch |err| dieOnError(err);
+    var store = Store.open(allocator, io, store_dir) catch |err| dieOnError(err);
     defer store.deinit();
 
     if (std.mem.eql(u8, cmd, "emit")) {
         cmdEmit(allocator, stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else if (std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "ls")) {
-        cmdList(allocator, stdout, &store, cmd_args) catch |err| dieOnError(err);
+        cmdList(allocator, io, stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else if (std.mem.eql(u8, cmd, "tail")) {
-        cmdTail(allocator, stdout, &store, cmd_args) catch |err| dieOnError(err);
+        cmdTail(allocator, io, stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else if (std.mem.eql(u8, cmd, "search")) {
         cmdSearch(allocator, stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else if (std.mem.eql(u8, cmd, "show")) {
@@ -82,7 +81,7 @@ pub fn main() !void {
     }
 }
 
-fn cmdInit(allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+fn cmdInit(allocator: std.mem.Allocator, io: std.Io, stdout: anytype, args: []const [:0]const u8) !void {
     var json = false;
 
     for (args) |arg| {
@@ -93,32 +92,32 @@ fn cmdInit(allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]cons
         }
     }
 
-    const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+    const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
     const store_dir = try std.fs.path.join(allocator, &.{ cwd, ".vent" });
     defer allocator.free(store_dir);
 
-    std.fs.makeDirAbsolute(store_dir) catch |err| switch (err) {
+    std.Io.Dir.createDirAbsolute(io, store_dir, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 
     const jsonl_path = try std.fs.path.join(allocator, &.{ store_dir, "events.jsonl" });
     defer allocator.free(jsonl_path);
-    if (!fileExists(jsonl_path)) {
-        var file = try std.fs.createFileAbsolute(jsonl_path, .{});
-        file.close();
+    if (!fileExists(io, jsonl_path)) {
+        const file = try std.Io.Dir.createFileAbsolute(io, jsonl_path, .{});
+        file.close(io);
     }
 
     const gitignore_path = try std.fs.path.join(allocator, &.{ store_dir, ".gitignore" });
     defer allocator.free(gitignore_path);
-    if (!fileExists(gitignore_path)) {
-        var file = try std.fs.createFileAbsolute(gitignore_path, .{});
-        defer file.close();
-        _ = try file.write("*.db\n*.db-wal\n*.db-shm\n");
+    if (!fileExists(io, gitignore_path)) {
+        const file = try std.Io.Dir.createFileAbsolute(io, gitignore_path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "*.db\n*.db-wal\n*.db-shm\n");
     }
 
-    var store = try Store.open(allocator, store_dir);
+    var store = try Store.open(allocator, io, store_dir);
     defer store.deinit();
 
     if (json) {
@@ -176,7 +175,7 @@ fn cmdEmit(allocator: std.mem.Allocator, stdout: anytype, store: *Store, args: [
     }
 }
 
-fn cmdList(allocator: std.mem.Allocator, stdout: anytype, store: *Store, args: []const [:0]const u8) !void {
+fn cmdList(allocator: std.mem.Allocator, io: std.Io, stdout: anytype, store: *Store, args: []const [:0]const u8) !void {
     var source: ?[]const u8 = null;
     var level: ?Level = null;
     var since: ?[]const u8 = null;
@@ -216,7 +215,7 @@ fn cmdList(allocator: std.mem.Allocator, stdout: anytype, store: *Store, args: [
 
     var since_ms: ?i64 = null;
     if (since) |s| {
-        since_ms = parseDurationAgo(s);
+        since_ms = parseDurationAgo(io, s);
     }
 
     var events = try store.list(.{
@@ -248,7 +247,7 @@ fn cmdList(allocator: std.mem.Allocator, stdout: anytype, store: *Store, args: [
     }
 }
 
-fn cmdTail(allocator: std.mem.Allocator, stdout: anytype, store: *Store, args: []const [:0]const u8) !void {
+fn cmdTail(allocator: std.mem.Allocator, io: std.Io, stdout: anytype, store: *Store, args: []const [:0]const u8) !void {
     var count: u32 = 20;
     var follow = false;
     var json = false;
@@ -296,12 +295,12 @@ fn cmdTail(allocator: std.mem.Allocator, stdout: anytype, store: *Store, args: [
     defer if (last_id) |lid| allocator.free(lid);
 
     while (true) {
-        std.Thread.sleep(500 * std.time.ns_per_ms);
+        try std.Io.Clock.Duration.sleep(.{ .clock = .boot, .raw = .fromNanoseconds(500 * std.time.ns_per_ms) }, io);
 
         store.deinit();
         const store_dir = try allocator.dupe(u8, store.store_dir);
         defer allocator.free(store_dir);
-        store.* = try Store.open(allocator, store_dir);
+        store.* = try Store.open(allocator, io, store_dir);
 
         var new_events = try store.tail(100, last_id);
         defer {
@@ -449,8 +448,8 @@ fn printEventHuman(stdout: anytype, event: *const Event) !void {
     try stdout.writeByte('\n');
 }
 
-fn parseDurationAgo(s: []const u8) ?i64 {
-    const now_ms: i64 = @intCast(std.time.milliTimestamp());
+fn parseDurationAgo(io: std.Io, s: []const u8) ?i64 {
+    const now_ms: i64 = @intCast(std.Io.Clock.now(.real, io).toMilliseconds());
 
     if (s.len < 2) return null;
 
@@ -469,24 +468,23 @@ fn parseDurationAgo(s: []const u8) ?i64 {
     return now_ms - ms;
 }
 
-fn discoverStore(allocator: std.mem.Allocator) ![]u8 {
-    if (std.process.getEnvVarOwned(allocator, "VENT_STORE")) |env| {
-        defer allocator.free(env);
+fn discoverStore(allocator: std.mem.Allocator, io: std.Io, environ_map: *std.process.Environ.Map) ![]u8 {
+    if (environ_map.get("VENT_STORE")) |env| {
         if (std.fs.path.isAbsolute(env)) {
             return try allocator.dupe(u8, env);
         }
-        const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+        const cwd = try std.process.currentPathAlloc(io, allocator);
         defer allocator.free(cwd);
         return try std.fs.path.join(allocator, &.{ cwd, env });
-    } else |_| {}
+    }
 
-    const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+    const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
 
     var current: []const u8 = cwd;
     while (true) {
         const candidate = try std.fs.path.join(allocator, &.{ current, ".vent" });
-        if (dirExists(candidate)) return candidate;
+        if (dirExists(io, candidate)) return candidate;
         allocator.free(candidate);
 
         const parent = std.fs.path.dirname(current) orelse break;
@@ -497,14 +495,14 @@ fn discoverStore(allocator: std.mem.Allocator) ![]u8 {
     return vent_mod.StoreError.StoreNotFound;
 }
 
-fn dirExists(path: []const u8) bool {
-    var dir = std.fs.openDirAbsolute(path, .{}) catch return false;
-    dir.close();
+fn dirExists(io: std.Io, path: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
+    dir.close(io);
     return true;
 }
 
-fn fileExists(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch return false;
+fn fileExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(io, path, .{}) catch return false;
     return true;
 }
 

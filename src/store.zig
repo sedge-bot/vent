@@ -80,12 +80,13 @@ pub const ListOptions = struct {
 
 pub const Store = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     db: *sqlite.c.sqlite3,
     store_dir: []const u8,
     jsonl_path: []const u8,
     ulid: ids.Generator,
 
-    pub fn open(allocator: std.mem.Allocator, store_dir: []const u8) !Store {
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, store_dir: []const u8) !Store {
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "events.db" });
         defer allocator.free(db_path);
         const jsonl_path = try std.fs.path.join(allocator, &.{ store_dir, "events.jsonl" });
@@ -99,10 +100,11 @@ pub const Store = struct {
 
         var store = Store{
             .allocator = allocator,
+            .io = io,
             .db = db,
             .store_dir = try allocator.dupe(u8, store_dir),
             .jsonl_path = jsonl_path,
-            .ulid = ids.Generator.init(ids.seedFromTime()),
+            .ulid = ids.Generator.init(ids.seedFromTime(io)),
         };
         errdefer allocator.free(store.store_dir);
 
@@ -179,9 +181,9 @@ pub const Store = struct {
     }
 
     fn importIfNeeded(self: *Store) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{}) catch return;
-        defer file.close();
-        const stat = try file.stat();
+        const file = std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{}) catch return;
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
         const size: i64 = @intCast(stat.size);
 
         const stored_offset = (try self.getMetaInt("jsonl_offset")) orelse 0;
@@ -200,10 +202,10 @@ pub const Store = struct {
     }
 
     fn importFromOffset(self: *Store, offset: i64) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{}) catch return;
-        defer file.close();
+        const file = std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{}) catch return;
+        defer file.close(self.io);
 
-        const stat = try file.stat();
+        const stat = try file.stat(self.io);
         const size = stat.size;
         if (size <= @as(u64, @intCast(offset))) return;
 
@@ -211,8 +213,7 @@ pub const Store = struct {
         const content = try self.allocator.alloc(u8, read_size);
         defer self.allocator.free(content);
 
-        try file.seekTo(@intCast(offset));
-        const bytes_read = try file.readAll(content);
+        const bytes_read = try file.readPositionalAll(self.io, content, @intCast(offset));
         const actual_content = content[0..bytes_read];
 
         var lines = std.mem.splitScalar(u8, actual_content, '\n');
@@ -281,8 +282,8 @@ pub const Store = struct {
 
 
     pub fn emit(self: *Store, source: []const u8, message: []const u8, level: Level, data: ?[]const u8) ![]u8 {
-        const now_ms: i64 = @intCast(std.time.milliTimestamp());
-        const id = try self.ulid.nextNow(self.allocator);
+        const now_ms: i64 = @intCast(std.Io.Clock.now(.real, self.io).toMilliseconds());
+        const id = try self.ulid.nextNow(self.io, self.allocator);
         errdefer self.allocator.free(id);
 
 
@@ -313,40 +314,38 @@ pub const Store = struct {
     }
 
     fn appendJsonl(self: *Store, id: []const u8, source: []const u8, message: []const u8, level: Level, data: ?[]const u8, created: i64) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{ .mode = .read_write }) catch |err| {
+        const file = std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{ .mode = .read_write }) catch |err| {
             if (err == error.FileNotFound) {
                 return self.createAndAppendJsonl(id, source, message, level, data, created);
             }
             return err;
         };
-        defer file.close();
-        try file.seekFromEnd(0);
+        defer file.close(self.io);
 
         var buf: [16384]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
+        var writer = std.Io.Writer.fixed(&buf);
 
-        try self.writeJsonlLine(writer, id, source, message, level, data, created);
-        _ = try file.write(fbs.getWritten());
+        try self.writeJsonlLine(&writer, id, source, message, level, data, created);
+        const stat_before = try file.stat(self.io);
+        try file.writePositionalAll(self.io, writer.buffered(), stat_before.size);
 
 
-        const stat = try file.stat();
+        const stat = try file.stat(self.io);
         try self.setMetaInt("jsonl_offset", @intCast(stat.size));
     }
 
     fn createAndAppendJsonl(self: *Store, id: []const u8, source: []const u8, message: []const u8, level: Level, data: ?[]const u8, created: i64) !void {
-        const file = try std.fs.createFileAbsolute(self.jsonl_path, .{});
-        defer file.close();
+        const file = try std.Io.Dir.createFileAbsolute(self.io, self.jsonl_path, .{});
+        defer file.close(self.io);
 
         var buf: [16384]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
+        var writer = std.Io.Writer.fixed(&buf);
 
-        try self.writeJsonlLine(writer, id, source, message, level, data, created);
-        _ = try file.write(fbs.getWritten());
+        try self.writeJsonlLine(&writer, id, source, message, level, data, created);
+        try file.writeStreamingAll(self.io, writer.buffered());
 
 
-        const stat = try file.stat();
+        const stat = try file.stat(self.io);
         try self.setMetaInt("jsonl_offset", @intCast(stat.size));
     }
 
